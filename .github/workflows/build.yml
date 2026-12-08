@@ -1,0 +1,526 @@
+
+name: Build AI Belajar APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Android Project
+        shell: bash
+        run: |
+          mkdir -p app/src/main/java/id/ai/belajar
+          mkdir -p backend
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AIBelajar"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "id.ai.belajar"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "id.ai.belajar"
+                  minSdk = 23
+                  targetSdk = 28
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+
+              <application
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:label="AI Belajar"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".FloatingService"
+                      android:exported="false"
+                      android:stopWithTask="false"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/id/ai/belajar/ChatStore.kt <<'EOF'
+          package id.ai.belajar
+
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+
+          class ChatStore(context: Context) :
+              SQLiteOpenHelper(context, "chat.db", null, 1) {
+
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL("CREATE TABLE chats (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, message TEXT, created_at INTEGER)")
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+
+              fun add(role: String, message: String) {
+                  writableDatabase.execSQL(
+                      "INSERT INTO chats(role,message,created_at) VALUES(?,?,?)",
+                      arrayOf(role, message, System.currentTimeMillis())
+                  )
+              }
+
+              fun history(): String {
+                  val c = readableDatabase.rawQuery(
+                      "SELECT role,message FROM chats ORDER BY id DESC LIMIT 30", null
+                  )
+                  val rows = mutableListOf<String>()
+                  while (c.moveToNext()) {
+                      rows.add("${c.getString(0)}: ${c.getString(1)}")
+                  }
+                  c.close()
+                  return rows.asReversed().joinToString("\n")
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/id/ai/belajar/AiClient.kt <<'EOF'
+          package id.ai.belajar
+
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object AiClient {
+              const val BACKEND_URL = "https://GANTI-DENGAN-URL-BACKEND/chat"
+
+              fun ask(prompt: String, callback: (String) -> Unit) {
+                  Thread {
+                      val result = try {
+                          val conn = URL(BACKEND_URL).openConnection() as HttpURLConnection
+                          conn.requestMethod = "POST"
+                          conn.connectTimeout = 20000
+                          conn.readTimeout = 30000
+                          conn.doOutput = true
+                          conn.setRequestProperty("Content-Type", "application/json")
+
+                          val body = JSONObject().put("message", prompt).toString()
+                          conn.outputStream.use {
+                              it.write(body.toByteArray(Charsets.UTF_8))
+                          }
+
+                          val stream = if (conn.responseCode in 200..299)
+                              conn.inputStream else conn.errorStream
+
+                          val response = stream.bufferedReader().use { it.readText() }
+                          conn.disconnect()
+
+                          JSONObject(response).optString(
+                              "reply", "AI belum memberikan jawaban."
+                          )
+                      } catch (e: Exception) {
+                          "AI belum terhubung. Backend perlu dikonfigurasi terlebih dahulu."
+                      }
+                      callback(result)
+                  }.start()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/id/ai/belajar/MainActivity.kt <<'EOF'
+          package id.ai.belajar
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+          class MainActivity : Activity() {
+              private lateinit var store: ChatStore
+              private lateinit var chat: TextView
+              private lateinit var question: EditText
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  store = ChatStore(this)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(20, 20, 20, 20)
+
+                  val title = TextView(this)
+                  title.text = "AI BELAJAR"
+                  title.textSize = 26f
+                  title.gravity = Gravity.CENTER
+                  root.addView(title)
+
+                  chat = TextView(this)
+                  chat.textSize = 16f
+                  chat.text = store.history().ifBlank {
+                      "Halo! Aku AI Belajar. Tanyakan pelajaran sekolah selain Matematika."
+                  }
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(chat)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  question = EditText(this)
+                  question.hint = "Tulis pertanyaan pelajaran..."
+                  root.addView(question)
+
+                  val send = Button(this)
+                  send.text = "KIRIM PERTANYAAN"
+                  send.setOnClickListener { sendQuestion() }
+                  root.addView(send)
+
+                  val photo = Button(this)
+                  photo.text = "BACA SOAL DARI FOTO"
+                  photo.setOnClickListener {
+                      val intent = Intent(Intent.ACTION_GET_CONTENT)
+                      intent.type = "image/*"
+                      startActivityForResult(intent, 100)
+                  }
+                  root.addView(photo)
+
+                  val floating = Button(this)
+                  floating.text = "AKTIFKAN ASISTEN MELAYANG"
+                  floating.setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          val intent = Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                          startActivity(intent)
+                      } else {
+                          startService(Intent(this, FloatingService::class.java))
+                      }
+                  }
+                  root.addView(floating)
+
+                  val stop = Button(this)
+                  stop.text = "MATIKAN ASISTEN MELAYANG"
+                  stop.setOnClickListener {
+                      stopService(Intent(this, FloatingService::class.java))
+                  }
+                  root.addView(stop)
+
+                  setContentView(root)
+              }
+
+              private fun sendQuestion() {
+                  val text = question.text.toString().trim()
+                  if (text.isEmpty()) return
+
+                  store.add("Kamu", text)
+                  chat.text = store.history() + "\nAI: Sedang berpikir..."
+                  question.setText("")
+
+                  AiClient.ask(
+                      "Jawab sebagai tutor sekolah dengan bahasa Indonesia yang mudah dipahami. Bantu semua pelajaran kecuali Matematika. Pertanyaan: $text"
+                  ) { answer ->
+                      mainHandler.post {
+                          store.add("AI", answer)
+                          chat.text = store.history()
+                      }
+                  }
+              }
+
+              @Deprecated("Legacy image picker callback")
+              override fun onActivityResult(
+                  requestCode: Int, resultCode: Int, data: Intent?
+              ) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 100 && resultCode == RESULT_OK) {
+                      val uri = data?.data ?: return
+                      try {
+                          val image = InputImage.fromFilePath(this, uri)
+                          val recognizer = TextRecognition.getClient(
+                              TextRecognizerOptions.DEFAULT_OPTIONS
+                          )
+                          recognizer.process(image)
+                              .addOnSuccessListener {
+                                  question.setText(it.text)
+                                  Toast.makeText(
+                                      this, "Teks foto terbaca. Periksa lalu kirim.",
+                                      Toast.LENGTH_LONG
+                                  ).show()
+                              }
+                              .addOnFailureListener {
+                                  Toast.makeText(this, "OCR gagal membaca foto.", Toast.LENGTH_LONG).show()
+                              }
+                              .addOnCompleteListener { recognizer.close() }
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Gagal membuka foto.", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/id/ai/belajar/FloatingService.kt <<'EOF'
+          package id.ai.belajar
+
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.*
+
+          class FloatingService : Service() {
+              private lateinit var wm: WindowManager
+              private var bubble: TextView? = null
+              private var panel: LinearLayout? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(
+                  intent: Intent?, flags: Int, startId: Int
+              ): Int {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  if (bubble == null) showBubble()
+                  return START_NOT_STICKY
+              }
+
+              private fun makeParams(width: Int, height: Int, focus: Boolean): WindowManager.LayoutParams {
+                  return WindowManager.LayoutParams(
+                      width, height,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      if (focus) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                      else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.END
+                      x = 20
+                      y = 180
+                  }
+              }
+
+              private fun showBubble() {
+                  bubble = TextView(this).apply {
+                      text = "AI"
+                      textSize = 18f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      setBackgroundColor(0xFF2457C5.toInt())
+                      setPadding(20, 14, 20, 14)
+                      setOnClickListener { showPanel() }
+                      setOnLongClickListener {
+                          stopSelf()
+                          true
+                      }
+                  }
+                  wm.addView(bubble, makeParams(-2, -2, false))
+              }
+
+              private fun showPanel() {
+                  if (panel != null) {
+                      try { wm.removeView(panel) } catch (_: Exception) {}
+                      panel = null
+                      return
+                  }
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(16, 16, 16, 16)
+                      setBackgroundColor(0xFFF5F5F5.toInt())
+                  }
+
+                  val title = TextView(this)
+                  title.text = "Asisten AI Belajar"
+                  title.textSize = 18f
+                  box.addView(title)
+
+                  val input = EditText(this)
+                  input.hint = "Tulis pertanyaan..."
+                  box.addView(input)
+
+                  val answer = TextView(this)
+                  answer.text = "Jawaban AI akan muncul di sini."
+                  box.addView(answer)
+
+                  val button = Button(this)
+                  button.text = "TANYA AI"
+                  button.setOnClickListener {
+                      answer.text = "Sedang berpikir..."
+                      AiClient.ask(input.text.toString()) {
+                          Handler(Looper.getMainLooper()).post {
+                              answer.text = it
+                          }
+                      }
+                  }
+                  box.addView(button)
+
+                  panel = box
+                  wm.addView(box, makeParams(850, -2, true))
+              }
+
+              override fun onDestroy() {
+                  try { bubble?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  bubble = null
+                  panel = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > backend/package.json <<'EOF'
+          {
+            "name": "ai-belajar-backend",
+            "version": "1.0.0",
+            "type": "module",
+            "scripts": {"start": "node server.js"},
+            "dependencies": {"express": "^4.21.2"}
+          }
+          EOF
+
+          cat > backend/server.js <<'EOF'
+          import express from "express";
+
+          const app = express();
+          app.use(express.json());
+
+          app.get("/", (req, res) => {
+              res.json({status: "AI Belajar aktif"});
+          });
+
+          app.post("/chat", async (req, res) => {
+              try {
+                  const message = String(req.body?.message || "").trim();
+                  if (!message) {
+                      return res.status(400).json({error: "Pertanyaan kosong"});
+                  }
+
+                  const key = process.env.AI_API_KEY;
+                  const url = process.env.AI_API_URL;
+                  const model = process.env.AI_MODEL || "gpt-4o-mini";
+
+                  if (!key || !url) {
+                      return res.status(503).json({error: "AI belum dikonfigurasi"});
+                  }
+
+                  const response = await fetch(url, {
+                      method: "POST",
+                      headers: {
+                          "Authorization": `Bearer ${key}`,
+                          "Content-Type": "application/json"
+                      },
+                      body: JSON.stringify({
+                          model,
+                          messages: [
+                              {
+                                  role: "system",
+                                  content: "Kamu tutor sekolah berbahasa Indonesia. Bantu semua mata pelajaran kecuali Matematika."
+                              },
+                              {role: "user", content: message}
+                          ]
+                      })
+                  });
+
+                  const data = await response.json();
+                  if (!response.ok) {
+                      return res.status(502).json({error: "Penyedia AI gagal"});
+                  }
+
+                  res.json({
+                      reply: data.choices?.[0]?.message?.content || "Tidak ada jawaban."
+                  });
+              } catch (error) {
+                  res.status(500).json({error: "Kesalahan server"});
+              }
+          });
+
+          app.listen(process.env.PORT || 3000);
+          EOF
+
+      - name: Build APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Belajar-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
